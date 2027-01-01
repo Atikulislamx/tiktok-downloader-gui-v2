@@ -36,7 +36,7 @@ from tiktok_downloader_gui import (
     ytdlp_path,
 )
 
-VERSION = "5.0.0"
+VERSION = "5.0.1"
 CREDIT = "Developed by Atikul Islam Rabbi"
 CREDIT_URL = "https://atikulislam.me"
 RELEASES_API = "https://api.github.com/repos/Atikulislamx/tiktok-downloader-gui-v2/releases/latest"
@@ -190,7 +190,7 @@ class UltimateApp:
         opts = tk.Frame(tab, bg=BG)
         opts.pack(fill=tk.X, pady=14)
         self.label(opts, "Browser cookies:").pack(side=tk.LEFT)
-        self.cookies_browser_var = tk.StringVar(value="chrome")
+        self.cookies_browser_var = tk.StringVar(value="None")
         ttk.Combobox(opts, textvariable=self.cookies_browser_var, width=10, state="readonly",
                      values=["None", "chrome", "edge", "firefox"]).pack(side=tk.LEFT, padx=(6, 18))
         self.label(opts, "Quality:").pack(side=tk.LEFT)
@@ -606,6 +606,10 @@ class UltimateApp:
                 return "failed", "stopped"
             if proc.returncode == 0:
                 return "ok", ""
+            if "cookie" in (stderr or "").lower() and self.cookies_browser_var.get() != "None":
+                self.cookies_browser_var.set("None")
+                self.log("[WARNING] Browser cookies could not be read (browser is running/locked). Continuing without cookies.")
+                continue
             last_reason = categorise_error(stderr)
             if last_reason in ("deleted/unavailable", "private/login required"):
                 break

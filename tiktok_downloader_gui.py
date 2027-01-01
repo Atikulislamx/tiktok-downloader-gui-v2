@@ -291,6 +291,13 @@ def _extract_profile_once(username, cookies_path="", proxy="", cookies_browser="
     command.append(f"https://www.tiktok.com/@{username}")
     proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                           text=True, timeout=1800, **NO_WINDOW)
+    if proc.returncode != 0 and cookies_browser and "cookie" in (proc.stderr or "").lower():
+        # Chrome locks/encrypts its cookie database while running
+        # (yt-dlp issue #7271). Retry once without browser cookies.
+        command = [part for part in command
+                   if part not in ("--cookies-from-browser", cookies_browser)]
+        proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, timeout=1800, **NO_WINDOW)
     if proc.returncode != 0:
         raise RuntimeError(categorise_error(proc.stderr))
     data = json.loads(proc.stdout)
