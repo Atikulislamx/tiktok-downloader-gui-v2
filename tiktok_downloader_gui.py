@@ -46,7 +46,7 @@ except ImportError:  # PDF input becomes unavailable, TXT/CSV still work
     pypdf = None
 
 APP_NAME = "TikTok Bulk Downloader"
-VERSION = "4.0.0"
+VERSION = "4.0.1"
 SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".tiktok_downloader_gui.json")
 HISTORY_FILE = os.path.join(os.path.expanduser("~"), ".tiktok_downloader_history.json")
 
@@ -58,6 +58,11 @@ VIDEO_ID_RE = re.compile(r"/(?:video|photo)/(\d+)")
 CREATOR_RE = re.compile(r"tiktok\.com/(@[\w.]+)")
 
 
+
+
+# On Windows, child console programs (yt-dlp.exe) would each pop open a
+# terminal window; this flag keeps them hidden behind the GUI.
+NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform.startswith("win") else {}
 
 def ytdlp_path():
     """Locate yt-dlp: bundled inside the portable EXE first, then PATH."""
@@ -238,7 +243,7 @@ def extract_profile_urls(username, cookies_path="", proxy=""):
         command += ["--proxy", proxy]
     command.append(f"https://www.tiktok.com/@{username}")
     proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                          text=True, timeout=1800)
+                          text=True, timeout=1800, **NO_WINDOW)
     if proc.returncode != 0:
         raise RuntimeError(categorise_error(proc.stderr))
     data = json.loads(proc.stdout)
@@ -642,11 +647,11 @@ class TikTokDownloaderApp:
         def worker():
             try:
                 version = subprocess.run([ytdlp_path() or "yt-dlp", "--version"], stdout=subprocess.PIPE,
-                                         stderr=subprocess.PIPE, text=True, timeout=30)
+                                         stderr=subprocess.PIPE, text=True, timeout=30, **NO_WINDOW)
                 self.log(f"Current yt-dlp version: {version.stdout.strip() or 'unknown'} — updating…")
                 result = subprocess.run(
                     [sys.executable, "-m", "pip", "install", "-U", "yt-dlp"],
-                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=600,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=600, **NO_WINDOW,
                 )
                 tail = "\n".join(result.stdout.splitlines()[-3:])
                 self.log("yt-dlp update finished. " + tail)
@@ -1003,6 +1008,7 @@ class TikTokDownloaderApp:
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
+                    **NO_WINDOW,
                 )
             except Exception as error:
                 return "failed", f"could not start yt-dlp: {error}"
