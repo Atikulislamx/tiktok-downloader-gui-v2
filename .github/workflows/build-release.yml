@@ -38,7 +38,7 @@ jobs:
           pyinstaller --onefile --windowed
           --name TikTokDownloaderGUI
           --add-binary "yt-dlp.exe;."
-          tiktok_downloader_gui.py
+          tiktok_downloader_ultimate.py
 
       - name: Attach EXE to the GitHub Release
         uses: softprops/action-gh-release@v2
