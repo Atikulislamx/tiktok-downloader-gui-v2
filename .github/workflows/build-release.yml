@@ -1,0 +1,49 @@
+name: Build portable Windows EXE and attach to release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create (for example v4.0.0)"
+        required: true
+        default: "v4.0.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Download yt-dlp binary to bundle inside the EXE
+        run: Invoke-WebRequest -Uri https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe -OutFile yt-dlp.exe
+
+      - name: Build portable EXE
+        run: >
+          pyinstaller --onefile --windowed
+          --name TikTokDownloaderGUI
+          --add-binary "yt-dlp.exe;."
+          tiktok_downloader_gui.py
+
+      - name: Attach EXE to the GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.event.release.tag_name || inputs.tag }}
+          name: TikTok Bulk Downloader GUI ${{ github.event.release.tag_name || inputs.tag }}
+          files: dist/TikTokDownloaderGUI.exe
+          generate_release_notes: true
