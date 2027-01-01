@@ -46,7 +46,7 @@ except ImportError:  # PDF input becomes unavailable, TXT/CSV still work
     pypdf = None
 
 APP_NAME = "TikTok Bulk Downloader"
-VERSION = "4.1.0"
+VERSION = "4.2.0"
 SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".tiktok_downloader_gui.json")
 HISTORY_FILE = os.path.join(os.path.expanduser("~"), ".tiktok_downloader_history.json")
 
@@ -228,7 +228,7 @@ def write_url_pdf(path, username, urls):
         handle.write(out)
 
 
-def extract_profile_urls(username, cookies_path="", proxy="", rounds=5, log=None):
+def extract_profile_urls(username, cookies_path="", proxy="", rounds=8, log=None, cookies_browser=""):
     """Collect every public video URL of a profile with yt-dlp flat extraction.
 
     TikTok profile listings truncate at random depth (yt-dlp issue #15348):
@@ -239,25 +239,40 @@ def extract_profile_urls(username, cookies_path="", proxy="", rounds=5, log=None
     merged, seen = [], set()
     empty_rounds = 0
     resolved = username
+    total_reported = None
     for round_num in range(1, rounds + 1):
-        resolved, urls = _extract_profile_once(username, cookies_path, proxy)
+        resolved, urls, total = _extract_profile_once(
+            username, cookies_path, proxy, cookies_browser
+        )
+        if total:
+            total_reported = total
         new = [url for url in urls if url not in seen]
         for url in new:
             seen.add(url)
             merged.append(url)
         if log:
+            target = f" / {total_reported} reported by TikTok" if total_reported else ""
             log(f"  extraction round {round_num}: {len(urls)} found, "
-                f"{len(new)} new, total so far {len(merged)}")
+                f"{len(new)} new, total so far {len(merged)}{target}")
+        if total_reported and len(merged) >= total_reported:
+            break
         if not new:
             empty_rounds += 1
-            if empty_rounds >= 2:
+            if empty_rounds >= 3:
                 break
         else:
             empty_rounds = 0
+    if log:
+        if total_reported and len(merged) < total_reported:
+            log(f"  [WARNING] Extracted {len(merged)} of {total_reported} posts TikTok reports. "
+                "The rest may be photo posts, private/region-locked videos, or TikTok "
+                "truncating the list. A cookies file / browser cookies usually gets more.")
+        elif total_reported:
+            log(f"  Complete: {len(merged)} of {total_reported} reported posts extracted.")
     return resolved, merged
 
 
-def _extract_profile_once(username, cookies_path="", proxy=""):
+def _extract_profile_once(username, cookies_path="", proxy="", cookies_browser=""):
     username = username.strip().lstrip("@")
     match = re.search(r"tiktok\.com/@([\w.]+)", username)
     if match:
@@ -267,6 +282,8 @@ def _extract_profile_once(username, cookies_path="", proxy=""):
     command = [ytdlp_path() or "yt-dlp", "--flat-playlist", "--dump-single-json", "--no-warnings"]
     if cookies_path and os.path.exists(cookies_path):
         command += ["--cookies", cookies_path]
+    elif cookies_browser:
+        command += ["--cookies-from-browser", cookies_browser]
     if proxy:
         command += ["--proxy", proxy]
     command.append(f"https://www.tiktok.com/@{username}")
@@ -275,6 +292,7 @@ def _extract_profile_once(username, cookies_path="", proxy=""):
     if proc.returncode != 0:
         raise RuntimeError(categorise_error(proc.stderr))
     data = json.loads(proc.stdout)
+    total_reported = data.get("playlist_count") or data.get("n_entries")
     urls = []
     for entry in data.get("entries") or []:
         if not entry:
@@ -285,7 +303,7 @@ def _extract_profile_once(username, cookies_path="", proxy=""):
             url = f"https://www.tiktok.com/@{username}/video/{video_id}"
         if "/video/" in url:
             urls.append(url.split("?")[0])
-    return username, list(dict.fromkeys(urls))
+    return username, list(dict.fromkeys(urls)), total_reported
 
 
 class TikTokDownloaderApp:
@@ -341,6 +359,7 @@ class TikTokDownloaderApp:
             "limit_rate": self.limit_rate_var.get(),
             "subtitles": self.subtitles_var.get(),
             "thumbnail": self.thumbnail_var.get(),
+            "cookies_browser": self.cookies_browser_var.get(),
         }
         try:
             with open(SETTINGS_FILE, "w", encoding="utf-8") as handle:
@@ -474,6 +493,12 @@ class TikTokDownloaderApp:
         tk.Label(options3, text="Schedule download at (HH:MM, blank=now):").pack(side=tk.LEFT)
         self.schedule_var = tk.StringVar()
         tk.Entry(options3, textvariable=self.schedule_var, width=8).pack(side=tk.LEFT, padx=(4, 14))
+        tk.Label(options3, text="Browser cookies:").pack(side=tk.LEFT, padx=(14, 0))
+        self.cookies_browser_var = tk.StringVar(value=self.settings.get("cookies_browser", "None"))
+        ttk.Combobox(
+            options3, textvariable=self.cookies_browser_var, width=9, state="readonly",
+            values=["None", "chrome", "edge", "firefox"],
+        ).pack(side=tk.LEFT, padx=(4, 14))
         tk.Button(options3, text="Check / update yt-dlp", command=self.update_ytdlp).pack(side=tk.LEFT)
 
         buttons = tk.Frame(self.root)
@@ -708,8 +733,10 @@ class TikTokDownloaderApp:
         for item in profiles:
             try:
                 self.log(f"Extracting all video URLs from profile: {item} …")
+                browser = self.cookies_browser_var.get()
                 username, urls = extract_profile_urls(
-                    item, self.cookies_var.get().strip(), log=self.log
+                    item, self.cookies_var.get().strip(), log=self.log,
+                    cookies_browser="" if browser == "None" else browser,
                 )
                 previous_txt = os.path.join(output_dir, f"tiktok_{username}_video_urls.txt")
                 if os.path.exists(previous_txt):
@@ -1034,6 +1061,8 @@ class TikTokDownloaderApp:
                 command += ["--write-thumbnail"]
             if cookies_path and os.path.exists(cookies_path):
                 command += ["--cookies", cookies_path]
+            elif self.cookies_browser_var.get() != "None":
+                command += ["--cookies-from-browser", self.cookies_browser_var.get()]
             if proxies:
                 command += ["--proxy", random.choice(proxies)]
             command.append(url)

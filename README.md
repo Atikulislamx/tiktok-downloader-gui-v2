@@ -40,6 +40,10 @@ On Windows you can also place `yt-dlp.exe` next to the script instead of install
 
 Settings are remembered between runs.
 
+## Version 4.2 — completeness check + browser cookies
+
+Extraction now walks up to 8 rounds (stopping after 3 rounds with nothing new, or as soon as TikTok's reported total post count is reached) and logs extracted-vs-reported counts, so you can see exactly how complete the PDF is. A **Browser cookies** selector (chrome / edge / firefox) uses your logged-in TikTok session for extraction and downloads — the most effective way past TikTok's truncated listings. Note: photo posts, private and region-locked videos cannot be listed by any tool, so a profile's displayed count can exceed the extractable video count.
+
 ## Version 4.1 — deep extraction
 
 TikTok profile listings truncate at random depth (yt-dlp issue #15348): one walk of a big profile may return ~1,099 URLs, the next far more. Extraction now walks the profile repeatedly (up to 5 rounds), merges every round, merges the previous extraction file too, and stops only when two rounds in a row add nothing new. Log shows each round's count. A cookies file from your logged-in TikTok session still helps TikTok return deeper listings.
