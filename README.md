@@ -1,4 +1,4 @@
-# TikTok Bulk Downloader GUI — Version 2
+# TikTok Bulk Downloader GUI — Version 3
 
 A Windows-friendly desktop app that downloads **every video from a list of TikTok URLs** — for example the PDF produced by the [TikTok Video URL Exporter](https://github.com/Atikulislamx/tiktok-video-url-exporter) extension.
 
@@ -6,11 +6,14 @@ Developed by [Atikul Islam Rabbi](https://atikulislam.me).
 
 ## What it does
 
-1. Select a **PDF, TXT, or CSV** file containing TikTok video URLs.
-2. Choose an output folder.
-3. Press **Start Downloading**. Videos are saved into per-creator folders (`@username/`) with safe filenames (`uploader_videoid.mp4`).
-4. Already-downloaded videos are skipped, so you can stop and resume any time.
-5. Anything that still fails after all retry passes is saved to a timestamped `failed_downloads_YYYYMMDD-HHMMSS.txt` in the output folder, with the failure reason next to each URL.
+**Step 1 — extract a profile (optional):** enter any TikTok username or profile URL and press **Extract URLs to PDF**. The app collects every public video URL of that profile and saves a numbered, clickable PDF (plus a TXT list) in the output folder. Tick the checkbox to start downloading automatically right after extraction.
+
+**Step 2 — download:** select a **PDF, TXT, or CSV** file of TikTok video URLs (or use the PDF from Step 1), choose an output folder, and press **Start Downloading**. Videos are saved watermark-free into per-creator folders (`@username/`) with safe filenames (`uploader_videoid.mp4`).
+
+- **Pause / Resume** any time; **Stop** terminates running downloads.
+- A persistent history remembers every downloaded video. If you run the same list again — even a month later — the app warns you how many videos are already downloaded and asks whether to download them again or skip them.
+- Successes and failures are kept in separate files: `downloaded_success.txt` and a timestamped `failed_downloads_YYYYMMDD-HHMMSS.txt` with the failure reason next to each URL.
+- **Retry failed only** re-runs just the failed list; failed videos are never marked as done, so they download on the next attempt.
 
 ## Install
 
@@ -32,6 +35,13 @@ On Windows you can also place `yt-dlp.exe` next to the script instead of install
 - **Cookies file (optional)** — a Netscape-format `cookies.txt` exported from your logged-in TikTok browser session. Helps with login-walled videos. Keep this file private.
 
 Settings are remembered between runs.
+
+## Version 3 additions
+
+- Profile extraction built in: username → PDF of all video URLs → optional automatic download, all in one app.
+- Pause/Resume (running downloads are suspended with psutil).
+- Persistent download history with an "already downloaded — download again?" warning across sessions.
+- Separate success and failed list files; one-click retry of failed videos only.
 
 ## Version 2 improvements
 

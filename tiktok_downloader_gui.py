@@ -36,13 +36,19 @@ from datetime import datetime
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 try:
+    import psutil
+except ImportError:  # pause then only takes effect between videos
+    psutil = None
+
+try:
     import pypdf
 except ImportError:  # PDF input becomes unavailable, TXT/CSV still work
     pypdf = None
 
 APP_NAME = "TikTok Bulk Downloader"
-VERSION = "2.0.0"
+VERSION = "3.0.0"
 SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".tiktok_downloader_gui.json")
+HISTORY_FILE = os.path.join(os.path.expanduser("~"), ".tiktok_downloader_history.json")
 
 URL_RE = re.compile(
     r"https?://(?:www\.|m\.)?tiktok\.com/@[\w.]+\/(?:video|photo)\/\d+"
@@ -92,15 +98,164 @@ def categorise_error(stderr_text):
     return lines[-1][:160] if lines else "unknown error"
 
 
+
+def load_history():
+    """Persistent download history: {video_id_or_url: {url, status, date, path, reason}}."""
+    try:
+        with open(HISTORY_FILE, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_history(history):
+    try:
+        tmp = HISTORY_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(history, handle, indent=1, ensure_ascii=False)
+        os.replace(tmp, HISTORY_FILE)
+    except Exception:
+        pass
+
+
+def history_key(url):
+    match = VIDEO_ID_RE.search(url)
+    return match.group(1) if match else url
+
+
+def write_url_pdf(path, username, urls):
+    """Write the same style of PDF the browser extension produces:
+    title, total count, numbered table of clickable video URLs, page footer."""
+    def esc(text):
+        return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+    per_page = 38
+    pages = [urls[i:i + per_page] for i in range(0, len(urls), per_page)] or [[]]
+    objects = []  # (body_bytes)
+    # 1 catalog, 2 pages, 3 font regular, 4 font bold; page objects follow.
+    page_ids = []
+    next_id = 5
+    page_objs = []
+    for page_index, chunk in enumerate(pages):
+        lines = []
+        links = []
+        if page_index == 0:
+            lines.append(("BT /F2 20 Tf 0.05 0.05 0.08 rg 48 790 Td (TikTok Profile Video URLs) Tj ET"))
+            lines.append(("BT /F1 11 Tf 0.35 0.35 0.4 rg 48 770 Td "
+                          f"(Complete extracted list of video links for @{esc(username)}) Tj ET"))
+            lines.append("0.98 0.17 0.33 rg 48 728 499 30 re f")
+            lines.append(("BT /F2 12 Tf 1 1 1 rg 60 738 Td "
+                          f"(Total Videos Exported: {len(urls)}) Tj ET"))
+            y = 706
+        else:
+            y = 790
+        lines.append(f"0.08 0.08 0.1 rg 48 {y - 4} 499 22 re f")
+        lines.append(f"BT /F2 10 Tf 1 1 1 rg 58 {y + 3} Td (#) Tj ET")
+        lines.append(f"BT /F2 10 Tf 1 1 1 rg 108 {y + 3} Td (VIDEO URL) Tj ET")
+        y -= 22
+        for offset, url in enumerate(chunk):
+            number = page_index * per_page + offset + 1
+            if offset % 2 == 1:
+                lines.append(f"0.96 0.96 0.97 rg 48 {y - 4} 499 18 re f")
+            lines.append(f"BT /F1 9 Tf 0.1 0.1 0.12 rg 58 {y + 1} Td ({number}) Tj ET")
+            lines.append(f"BT /F1 9 Tf 0.05 0.3 0.75 rg 108 {y + 1} Td ({esc(url)}) Tj ET")
+            links.append((108, y - 3, 540, y + 13, url))
+            y -= 18
+        lines.append(("BT /F1 8 Tf 0.5 0.5 0.55 rg 48 32 Td (TikTok Video URLs Export) Tj ET"))
+        lines.append((f"BT /F1 8 Tf 0.5 0.5 0.55 rg 470 32 Td "
+                      f"(Page {page_index + 1} of {len(pages)}) Tj ET"))
+        content = "\n".join(lines).encode("latin-1", "replace")
+        content_id = next_id; next_id += 1
+        annot_ids = []
+        annot_objs = []
+        for x1, y1, x2, y2, url in links:
+            annot_ids.append(next_id)
+            annot_objs.append((next_id, (
+                f"<< /Type /Annot /Subtype /Link /Rect [{x1} {y1} {x2} {y2}] "
+                f"/Border [0 0 0] /A << /S /URI /URI ({esc(url)}) >> >>"
+            ).encode("latin-1", "replace")))
+            next_id += 1
+        page_id = next_id; next_id += 1
+        page_ids.append(page_id)
+        annots = (" /Annots [" + " ".join(f"{i} 0 R" for i in annot_ids) + "]") if annot_ids else ""
+        page_objs.append((content_id, b"<< /Length " + str(len(content)).encode() + b" >>\nstream\n" + content + b"\nendstream"))
+        page_objs.extend(annot_objs)
+        page_objs.append((page_id, (
+            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+            f"/Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> "
+            f"/Contents {content_id} 0 R{annots} >>"
+        ).encode("latin-1")))
+
+    kids = " ".join(f"{i} 0 R" for i in page_ids)
+    all_objs = [
+        (1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+        (2, f"<< /Type /Pages /Kids [{kids}] /Count {len(page_ids)} >>".encode("latin-1")),
+        (3, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+        (4, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>"),
+    ] + page_objs
+
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = {}
+    for obj_id, body in sorted(all_objs):
+        offsets[obj_id] = len(out)
+        out += f"{obj_id} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref = len(out)
+    count = max(offsets) + 1
+    out += f"xref\n0 {count}\n".encode()
+    out += b"0000000000 65535 f \n"
+    for obj_id in range(1, count):
+        out += f"{offsets[obj_id]:010d} 00000 n \n".encode()
+    out += (f"trailer\n<< /Size {count} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF").encode()
+    with open(path, "wb") as handle:
+        handle.write(out)
+
+
+def extract_profile_urls(username, cookies_path="", proxy=""):
+    """Collect every public video URL of a profile with yt-dlp flat extraction."""
+    username = username.strip().lstrip("@")
+    match = re.search(r"tiktok\.com/@([\w.]+)", username)
+    if match:
+        username = match.group(1)
+    if not re.fullmatch(r"[\w.]+", username):
+        raise ValueError("Enter a valid TikTok username or profile URL.")
+    command = ["yt-dlp", "--flat-playlist", "--dump-single-json", "--no-warnings"]
+    if cookies_path and os.path.exists(cookies_path):
+        command += ["--cookies", cookies_path]
+    if proxy:
+        command += ["--proxy", proxy]
+    command.append(f"https://www.tiktok.com/@{username}")
+    proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          text=True, timeout=1800)
+    if proc.returncode != 0:
+        raise RuntimeError(categorise_error(proc.stderr))
+    data = json.loads(proc.stdout)
+    urls = []
+    for entry in data.get("entries") or []:
+        if not entry:
+            continue
+        url = entry.get("url") or entry.get("webpage_url") or ""
+        video_id = entry.get("id")
+        if "/video/" not in url and video_id and str(video_id).isdigit():
+            url = f"https://www.tiktok.com/@{username}/video/{video_id}"
+        if "/video/" in url:
+            urls.append(url.split("?")[0])
+    return username, list(dict.fromkeys(urls))
+
+
 class TikTokDownloaderApp:
     def __init__(self, root):
         self.root = root
         self.root.title(f"{APP_NAME} v{VERSION}")
-        self.root.geometry("860x780")
+        self.root.geometry("880x860")
         self.root.minsize(760, 680)
 
         self.ui_queue = queue.Queue()
         self.stop_event = threading.Event()
+        self.pause_event = threading.Event()
+        self.history = load_history()
+        self.force_redownload = set()
+        self.last_failed_file = ""
         self.active_processes = set()
         self.process_lock = threading.Lock()
         self.worker_thread = None
@@ -160,6 +315,32 @@ class TikTokDownloaderApp:
             text="PDF / TXT / CSV থেকে সব TikTok video download করুন  ·  Developed by Atikul Islam Rabbi",
             font=("Segoe UI", 9), bg="#0f0f12", fg="#b9b9c4",
         ).pack(anchor="w", padx=18, pady=(2, 14))
+
+        profile_frame = tk.LabelFrame(
+            self.root, text=" Step 1 (optional): extract all video URLs from a profile ",
+            font=("Segoe UI", 10, "bold"), padx=10, pady=8,
+        )
+        profile_frame.pack(fill=tk.X, padx=18, pady=(12, 0))
+        profile_frame.columnconfigure(1, weight=1)
+        tk.Label(profile_frame, text="TikTok username / profile URL:").grid(
+            row=0, column=0, sticky="w", padx=(0, 8)
+        )
+        self.profile_var = tk.StringVar()
+        tk.Entry(profile_frame, textvariable=self.profile_var, font=("Segoe UI", 10)).grid(
+            row=0, column=1, sticky="ew"
+        )
+        self.extract_btn = tk.Button(
+            profile_frame, text="Extract URLs to PDF", font=("Segoe UI", 10, "bold"),
+            bg="#16161c", fg="white", padx=14, pady=5, relief=tk.FLAT,
+            command=self.start_extract,
+        )
+        self.extract_btn.grid(row=0, column=2, padx=(8, 0))
+        self.extract_then_download_var = tk.BooleanVar(value=True)
+        tk.Checkbutton(
+            profile_frame,
+            text="After extracting, automatically start downloading the videos (watermark-free)",
+            variable=self.extract_then_download_var,
+        ).grid(row=1, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         form = tk.Frame(self.root)
         form.pack(fill=tk.X, padx=18, pady=12)
@@ -221,6 +402,17 @@ class TikTokDownloaderApp:
             state=tk.DISABLED, command=self.stop,
         )
         self.stop_btn.pack(side=tk.LEFT, padx=6)
+        self.pause_btn = tk.Button(
+            buttons, text="⏸  Pause", font=("Segoe UI", 11, "bold"),
+            bg="#f5a623", fg="white", padx=18, pady=7, relief=tk.FLAT,
+            state=tk.DISABLED, command=self.toggle_pause,
+        )
+        self.pause_btn.pack(side=tk.LEFT, padx=6)
+        self.retry_failed_btn = tk.Button(
+            buttons, text="↻  Retry failed only", font=("Segoe UI", 10),
+            padx=14, pady=7, relief=tk.FLAT, command=self.retry_failed,
+        )
+        self.retry_failed_btn.pack(side=tk.LEFT, padx=6)
         tk.Button(
             buttons, text="Open output folder", font=("Segoe UI", 10),
             padx=14, pady=7, relief=tk.FLAT, command=self.open_output,
@@ -297,6 +489,11 @@ class TikTokDownloaderApp:
                     self._append_log(payload)
                 elif kind == "progress":
                     self._refresh_progress()
+                elif kind == "extracted":
+                    self._on_extracted(payload)
+                elif kind == "extract_failed":
+                    self.extract_btn.config(state=tk.NORMAL, text="Extract URLs to PDF")
+                    messagebox.showerror("Extraction failed", payload)
                 elif kind == "finished":
                     self._on_finished(payload)
         except queue.Empty:
@@ -361,6 +558,103 @@ class TikTokDownloaderApp:
                 "Install it with: pip install pypdf"
             )
 
+    # ---------- profile extraction ----------
+    def start_extract(self):
+        profile = self.profile_var.get().strip()
+        if not profile:
+            messagebox.showerror("Error", "Enter a TikTok username or profile URL first.")
+            return
+        if shutil.which("yt-dlp") is None:
+            messagebox.showerror("yt-dlp not found", "yt-dlp is required. Install it with:\n\npip install -U yt-dlp")
+            return
+        self.save_settings()
+        self.extract_btn.config(state=tk.DISABLED, text="Extracting… (big profiles take a while)")
+        threading.Thread(target=self.run_extract, args=(profile,), daemon=True).start()
+
+    def run_extract(self, profile):
+        try:
+            self.log(f"Extracting all video URLs from profile: {profile} …")
+            username, urls = extract_profile_urls(profile, self.cookies_var.get().strip())
+            if not urls:
+                raise RuntimeError("No public videos found (private profile, wrong username, or login required — try a cookies file).")
+            output_dir = self.output_var.get().strip() or "tiktok_downloads"
+            os.makedirs(output_dir, exist_ok=True)
+            pdf_path = os.path.join(output_dir, f"tiktok_{username}_video_urls.pdf")
+            txt_path = os.path.join(output_dir, f"tiktok_{username}_video_urls.txt")
+            write_url_pdf(pdf_path, username, urls)
+            with open(txt_path, "w", encoding="utf-8") as handle:
+                handle.write("\n".join(urls) + "\n")
+            self.log(f"Extracted {len(urls)} video URLs from @{username}.")
+            self.log(f"PDF saved: {pdf_path}")
+            self.post("extracted", (pdf_path, len(urls)))
+        except Exception as error:
+            self.log(f"[ERROR] Profile extraction failed: {error}")
+            self.post("extract_failed", str(error))
+
+    def _on_extracted(self, payload):
+        pdf_path, count = payload
+        self.extract_btn.config(state=tk.NORMAL, text="Extract URLs to PDF")
+        self.input_var.set(pdf_path)
+        self.save_settings()
+        if self.extract_then_download_var.get():
+            self.log(f"Starting download of {count} videos from the extracted PDF…")
+            self.start()
+        else:
+            messagebox.showinfo("Extraction complete", f"{count} video URLs saved to:\n{pdf_path}")
+
+    # ---------- pause / resume ----------
+    def toggle_pause(self):
+        if self.pause_event.is_set():
+            self.pause_event.clear()
+            self.pause_btn.config(text="⏸  Pause")
+            self.log("[INFO] Resumed.")
+            self._suspend_processes(False)
+        else:
+            self.pause_event.set()
+            self.pause_btn.config(text="▶  Resume")
+            self.log("[INFO] Paused. Running downloads are suspended; queued videos wait.")
+            self._suspend_processes(True)
+
+    def _suspend_processes(self, suspend):
+        if psutil is None:
+            if suspend:
+                self.log("[INFO] Install psutil (pip install psutil) to suspend running downloads instantly; otherwise pause applies between videos.")
+            return
+        with self.process_lock:
+            processes = list(self.active_processes)
+        for proc in processes:
+            try:
+                handle = psutil.Process(proc.pid)
+                if suspend:
+                    handle.suspend()
+                else:
+                    handle.resume()
+            except Exception:
+                pass
+
+    def wait_if_paused(self):
+        while self.pause_event.is_set() and not self.stop_event.is_set():
+            time.sleep(0.3)
+
+    def retry_failed(self):
+        candidate = self.last_failed_file
+        if not candidate or not os.path.exists(candidate):
+            output_dir = self.output_var.get().strip() or "tiktok_downloads"
+            failed_files = []
+            if os.path.isdir(output_dir):
+                failed_files = sorted(
+                    (os.path.join(output_dir, name) for name in os.listdir(output_dir)
+                     if name.startswith("failed_downloads") and name.endswith(".txt")),
+                    key=os.path.getmtime,
+                )
+            candidate = failed_files[-1] if failed_files else ""
+        if not candidate:
+            messagebox.showinfo("No failed list", "No failed_downloads file was found in the output folder yet.")
+            return
+        self.input_var.set(candidate)
+        self.log(f"Retrying only the failed videos from: {candidate}")
+        self.start()
+
     # ---------- control ----------
     def start(self):
         input_path = self.input_var.get().strip()
@@ -374,18 +668,44 @@ class TikTokDownloaderApp:
             )
             return
         self.save_settings()
+        # Warn about videos downloaded in any earlier session (even a month ago).
+        try:
+            upcoming = extract_urls(input_path)
+        except Exception:
+            upcoming = []
+        already = [
+            url for url in upcoming
+            if self.history.get(history_key(url), {}).get("status") == "success"
+        ]
+        self.force_redownload = set()
+        if already:
+            answer = messagebox.askyesnocancel(
+                "Already downloaded",
+                f"{len(already)} of {len(upcoming)} videos were already downloaded in an earlier session.\n\n"
+                "Yes = download them again anyway\n"
+                "No = skip them, download only the rest\n"
+                "Cancel = do not start",
+            )
+            if answer is None:
+                return
+            if answer:
+                self.force_redownload = set(already)
         self.stop_event.clear()
+        self.pause_event.clear()
         self.done_ok, self.done_skipped, self.failed_final = set(), set(), {}
         self.total = 0
         self.started_at = time.time()
         self.start_btn.config(state=tk.DISABLED)
         self.stop_btn.config(state=tk.NORMAL)
+        self.pause_btn.config(state=tk.NORMAL, text="⏸  Pause")
         self._refresh_progress()
         self.worker_thread = threading.Thread(target=self.run_downloader, daemon=True)
         self.worker_thread.start()
 
     def stop(self):
         self.stop_event.set()
+        self.pause_event.clear()
+        self._suspend_processes(False)
         self.log("[INFO] Stop requested — terminating running downloads…")
         with self.process_lock:
             processes = list(self.active_processes)
@@ -398,6 +718,8 @@ class TikTokDownloaderApp:
     def _on_finished(self, summary):
         self.start_btn.config(state=tk.NORMAL)
         self.stop_btn.config(state=tk.DISABLED)
+        self.pause_btn.config(state=tk.DISABLED, text="⏸  Pause")
+        self.pause_event.clear()
         self._refresh_progress()
         title, message, is_error = summary
         if is_error:
@@ -456,24 +778,33 @@ class TikTokDownloaderApp:
 
     def download_one(self, url, base_output, proxies, cookies_path, timeout):
         """Returns (status, reason) where status is ok / skipped / failed."""
+        self.wait_if_paused()
         if self.stop_event.is_set():
             return "failed", "stopped"
         creator = CREATOR_RE.search(url)
         folder = os.path.join(base_output, creator.group(1)) if creator else base_output
         os.makedirs(folder, exist_ok=True)
-        if self.already_have(folder, url):
+        if url not in self.force_redownload and self.already_have(folder, url):
             return "skipped", "already downloaded"
 
         last_reason = "unknown error"
         for attempt in range(1, 4):
+            self.wait_if_paused()
             if self.stop_event.is_set():
                 return "failed", "stopped"
             command = [
                 "yt-dlp",
                 "-P", folder,
                 "-o", "%(uploader)s_%(id)s.%(ext)s",
-                "--no-overwrites",
-                "--download-archive", os.path.join(folder, ".download-archive.txt"),
+            ]
+            if url in self.force_redownload:
+                command.append("--force-overwrites")
+            else:
+                command += [
+                    "--no-overwrites",
+                    "--download-archive", os.path.join(folder, ".download-archive.txt"),
+                ]
+            command += [
                 "-f", "bv*+ba/b",
                 "--merge-output-format", "mp4",
                 "--retries", "3",
@@ -601,6 +932,14 @@ class TikTokDownloaderApp:
                         break
                     time.sleep(1)
 
+        # Persist history so future runs (even a month later) know what is done.
+        now = datetime.now().isoformat(timespec="seconds")
+        for url in self.done_ok:
+            self.history[history_key(url)] = {"url": url, "status": "success", "date": now, "output": base_output}
+        for url in self.done_skipped:
+            self.history.setdefault(history_key(url), {"url": url, "status": "success", "date": now, "output": base_output})
+        save_history(self.history)
+
         stopped = self.stop_event.is_set()
         if remaining and not stopped:
             self.failed_final = {url: self.failed_final.get(url, "failed") for url in remaining}
@@ -610,6 +949,12 @@ class TikTokDownloaderApp:
         if self.failed_final:
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
             failed_log_path = os.path.join(base_output, f"failed_downloads_{stamp}.txt")
+            for url, reason in self.failed_final.items():
+                self.history[history_key(url)] = {
+                    "url": url, "status": "failed", "date": datetime.now().isoformat(timespec="seconds"),
+                    "reason": reason,
+                }
+            save_history(self.history)
             try:
                 with open(failed_log_path, "w", encoding="utf-8") as handle:
                     handle.write("# Failed TikTok video URLs (url<TAB>reason)\n")
@@ -618,6 +963,19 @@ class TikTokDownloaderApp:
                 self.log(f"Failed URLs saved to: {failed_log_path}")
             except Exception as error:
                 self.log(f"[WARNING] Could not write failed log: {error}")
+
+        # Separate success / failed list files in the output folder.
+        try:
+            success_path = os.path.join(base_output, "downloaded_success.txt")
+            with open(success_path, "w", encoding="utf-8") as handle:
+                handle.write("# Successfully downloaded TikTok video URLs\n")
+                for url in sorted(self.done_ok | self.done_skipped):
+                    handle.write(url + "\n")
+            self.log(f"Success list saved: {success_path}")
+            if failed_log_path:
+                self.last_failed_file = failed_log_path
+        except Exception as error:
+            self.log(f"[WARNING] Could not write success list: {error}")
 
         summary_lines = [
             f"Downloaded: {len(self.done_ok)}",
