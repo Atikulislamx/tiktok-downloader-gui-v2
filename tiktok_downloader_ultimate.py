@@ -36,7 +36,7 @@ from tiktok_downloader_gui import (
     ytdlp_path,
 )
 
-VERSION = "5.0.1"
+VERSION = "5.0.2"
 CREDIT = "Developed by Atikul Islam Rabbi"
 CREDIT_URL = "https://atikulislam.me"
 RELEASES_API = "https://api.github.com/repos/Atikulislamx/tiktok-downloader-gui-v2/releases/latest"

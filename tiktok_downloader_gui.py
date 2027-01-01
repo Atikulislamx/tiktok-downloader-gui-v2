@@ -270,7 +270,10 @@ def extract_profile_urls(username, cookies_path="", proxy="", rounds=8, log=None
                 "The rest may be photo posts, private/region-locked videos, or TikTok "
                 "truncating the list. A cookies file / browser cookies usually gets more.")
         elif total_reported:
-            log(f"  Complete: {len(merged)} of {total_reported} reported posts extracted.")
+            videos = sum(1 for u in merged if "/video/" in u)
+            photos = sum(1 for u in merged if "/photo/" in u)
+            log(f"  Complete: {len(merged)} of {total_reported} reported posts extracted "
+                f"({videos} videos, {photos} photo posts).")
     return resolved, merged
 
 
@@ -308,9 +311,9 @@ def _extract_profile_once(username, cookies_path="", proxy="", cookies_browser="
             continue
         url = entry.get("url") or entry.get("webpage_url") or ""
         video_id = entry.get("id")
-        if "/video/" not in url and video_id and str(video_id).isdigit():
+        if "/video/" not in url and "/photo/" not in url and video_id and str(video_id).isdigit():
             url = f"https://www.tiktok.com/@{username}/video/{video_id}"
-        if "/video/" in url:
+        if "/video/" in url or "/photo/" in url:
             urls.append(url.split("?")[0])
     return username, list(dict.fromkeys(urls)), total_reported
 
