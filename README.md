@@ -1,4 +1,4 @@
-# TikTok Bulk Downloader GUI — Version 3
+# TikTok Bulk Downloader GUI — Version 4
 
 A Windows-friendly desktop app that downloads **every video from a list of TikTok URLs** — for example the PDF produced by the [TikTok Video URL Exporter](https://github.com/Atikulislamx/tiktok-video-url-exporter) extension.
 
@@ -15,7 +15,11 @@ Developed by [Atikul Islam Rabbi](https://atikulislam.me).
 - Successes and failures are kept in separate files: `downloaded_success.txt` and a timestamped `failed_downloads_YYYYMMDD-HHMMSS.txt` with the failure reason next to each URL.
 - **Retry failed only** re-runs just the failed list; failed videos are never marked as done, so they download on the next attempt.
 
-## Install
+## Download (portable EXE, no Python needed)
+
+Grab **TikTokDownloaderGUI.exe** from the [Releases](https://github.com/Atikulislamx/tiktok-downloader-gui-v2/releases) page and double-click it. yt-dlp is bundled inside.
+
+## Install from source
 
 Requirements: Python 3.10+, yt-dlp, pypdf.
 
@@ -36,7 +40,7 @@ On Windows you can also place `yt-dlp.exe` next to the script instead of install
 
 Settings are remembered between runs.
 
-## Version 3 additions
+## Version 4 additions
 
 - Profile extraction built in: username → PDF of all video URLs → optional automatic download, all in one app.
 - Pause/Resume (running downloads are suspended with psutil).

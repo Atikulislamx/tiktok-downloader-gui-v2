@@ -32,7 +32,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from datetime import datetime
+from datetime import datetime, timedelta
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
 try:
@@ -46,7 +46,7 @@ except ImportError:  # PDF input becomes unavailable, TXT/CSV still work
     pypdf = None
 
 APP_NAME = "TikTok Bulk Downloader"
-VERSION = "3.0.0"
+VERSION = "4.0.0"
 SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".tiktok_downloader_gui.json")
 HISTORY_FILE = os.path.join(os.path.expanduser("~"), ".tiktok_downloader_history.json")
 
@@ -56,6 +56,18 @@ URL_RE = re.compile(
 )
 VIDEO_ID_RE = re.compile(r"/(?:video|photo)/(\d+)")
 CREATOR_RE = re.compile(r"tiktok\.com/(@[\w.]+)")
+
+
+
+def ytdlp_path():
+    """Locate yt-dlp: bundled inside the portable EXE first, then PATH."""
+    bundled_dir = getattr(sys, "_MEIPASS", None)
+    if bundled_dir:
+        for name in ("yt-dlp.exe", "yt-dlp"):
+            candidate = os.path.join(bundled_dir, name)
+            if os.path.exists(candidate):
+                return candidate
+    return shutil.which("yt-dlp")
 
 
 def extract_urls_from_text(text):
@@ -219,7 +231,7 @@ def extract_profile_urls(username, cookies_path="", proxy=""):
         username = match.group(1)
     if not re.fullmatch(r"[\w.]+", username):
         raise ValueError("Enter a valid TikTok username or profile URL.")
-    command = ["yt-dlp", "--flat-playlist", "--dump-single-json", "--no-warnings"]
+    command = [ytdlp_path() or "yt-dlp", "--flat-playlist", "--dump-single-json", "--no-warnings"]
     if cookies_path and os.path.exists(cookies_path):
         command += ["--cookies", cookies_path]
     if proxy:
@@ -256,6 +268,8 @@ class TikTokDownloaderApp:
         self.history = load_history()
         self.force_redownload = set()
         self.last_failed_file = ""
+        self.fragments = 4
+        self.watch_stop = threading.Event()
         self.active_processes = set()
         self.process_lock = threading.Lock()
         self.worker_thread = None
@@ -289,6 +303,11 @@ class TikTokDownloaderApp:
             "workers": self.workers_var.get(),
             "timeout": self.timeout_var.get(),
             "passes": self.passes_var.get(),
+            "speed_mode": self.speed_mode_var.get(),
+            "quality": self.quality_var.get(),
+            "limit_rate": self.limit_rate_var.get(),
+            "subtitles": self.subtitles_var.get(),
+            "thumbnail": self.thumbnail_var.get(),
         }
         try:
             with open(SETTINGS_FILE, "w", encoding="utf-8") as handle:
@@ -317,7 +336,7 @@ class TikTokDownloaderApp:
         ).pack(anchor="w", padx=18, pady=(2, 14))
 
         profile_frame = tk.LabelFrame(
-            self.root, text=" Step 1 (optional): extract all video URLs from a profile ",
+            self.root, text=" Step 1 (optional): extract all video URLs from profiles (comma-separated for many) ",
             font=("Segoe UI", 10, "bold"), padx=10, pady=8,
         )
         profile_frame.pack(fill=tk.X, padx=18, pady=(12, 0))
@@ -387,6 +406,42 @@ class TikTokDownloaderApp:
         ttk.Spinbox(options, from_=1, to=6, width=4, textvariable=self.passes_var).pack(
             side=tk.LEFT, padx=(4, 0)
         )
+
+        options2 = tk.Frame(self.root)
+        options2.pack(fill=tk.X, padx=18, pady=(8, 0))
+        tk.Label(options2, text="Speed mode:").pack(side=tk.LEFT)
+        self.speed_mode_var = tk.StringVar(value=self.settings.get("speed_mode", "Balanced"))
+        speed_box = ttk.Combobox(
+            options2, textvariable=self.speed_mode_var, width=11, state="readonly",
+            values=["Safe", "Balanced", "Turbo"],
+        )
+        speed_box.pack(side=tk.LEFT, padx=(4, 14))
+        speed_box.bind("<<ComboboxSelected>>", lambda _e: self.apply_speed_mode())
+        tk.Label(options2, text="Quality:").pack(side=tk.LEFT)
+        self.quality_var = tk.StringVar(value=self.settings.get("quality", "Original"))
+        ttk.Combobox(
+            options2, textvariable=self.quality_var, width=11, state="readonly",
+            values=["Original", "720p", "480p"],
+        ).pack(side=tk.LEFT, padx=(4, 14))
+        tk.Label(options2, text="Speed limit (KB/s, 0=none):").pack(side=tk.LEFT)
+        self.limit_rate_var = tk.IntVar(value=int(self.settings.get("limit_rate", 0)))
+        ttk.Spinbox(options2, from_=0, to=100000, increment=100, width=8,
+                    textvariable=self.limit_rate_var).pack(side=tk.LEFT, padx=(4, 14))
+        self.subtitles_var = tk.BooleanVar(value=bool(self.settings.get("subtitles", False)))
+        tk.Checkbutton(options2, text="Subtitles", variable=self.subtitles_var).pack(side=tk.LEFT)
+        self.thumbnail_var = tk.BooleanVar(value=bool(self.settings.get("thumbnail", False)))
+        tk.Checkbutton(options2, text="Thumbnail", variable=self.thumbnail_var).pack(side=tk.LEFT)
+
+        options3 = tk.Frame(self.root)
+        options3.pack(fill=tk.X, padx=18, pady=(6, 0))
+        tk.Label(options3, text="Watch profiles every (min, 0=off):").pack(side=tk.LEFT)
+        self.watch_minutes_var = tk.IntVar(value=0)
+        ttk.Spinbox(options3, from_=0, to=1440, increment=5, width=6,
+                    textvariable=self.watch_minutes_var).pack(side=tk.LEFT, padx=(4, 14))
+        tk.Label(options3, text="Schedule download at (HH:MM, blank=now):").pack(side=tk.LEFT)
+        self.schedule_var = tk.StringVar()
+        tk.Entry(options3, textvariable=self.schedule_var, width=8).pack(side=tk.LEFT, padx=(4, 14))
+        tk.Button(options3, text="Check / update yt-dlp", command=self.update_ytdlp).pack(side=tk.LEFT)
 
         buttons = tk.Frame(self.root)
         buttons.pack(pady=14)
@@ -491,6 +546,11 @@ class TikTokDownloaderApp:
                     self._refresh_progress()
                 elif kind == "extracted":
                     self._on_extracted(payload)
+                elif kind == "scheduled_start":
+                    self.start()
+                elif kind == "watch_new":
+                    self.input_var.set(payload)
+                    self.start()
                 elif kind == "extract_failed":
                     self.extract_btn.config(state=tk.NORMAL, text="Extract URLs to PDF")
                     messagebox.showerror("Extraction failed", payload)
@@ -547,7 +607,7 @@ class TikTokDownloaderApp:
         return f"{secs}s"
 
     def check_dependencies(self):
-        if shutil.which("yt-dlp") is None:
+        if ytdlp_path() is None:
             self._append_log(
                 "[WARNING] yt-dlp was not found on PATH. Install it first: "
                 "pip install -U yt-dlp  (or download yt-dlp.exe next to this script)."
@@ -558,13 +618,49 @@ class TikTokDownloaderApp:
                 "Install it with: pip install pypdf"
             )
 
+    # ---------- speed / maintenance ----------
+    def apply_speed_mode(self):
+        presets = {
+            # workers, timeout, passes, fragments
+            "Safe": (2, 300, 3, 1),
+            "Balanced": (4, 240, 2, 4),
+            "Turbo": (8, 150, 1, 8),
+        }
+        workers, timeout, passes, fragments = presets.get(self.speed_mode_var.get(), presets["Balanced"])
+        self.workers_var.set(workers)
+        self.timeout_var.set(timeout)
+        self.passes_var.set(passes)
+        self.fragments = fragments
+        self.log(
+            f"Speed mode {self.speed_mode_var.get()}: {workers} parallel, "
+            f"{fragments} fragments/video, timeout {timeout}s, {passes} pass(es)."
+        )
+        if self.speed_mode_var.get() == "Turbo":
+            self.log("[WARNING] Turbo can trigger TikTok rate limits; if failures rise, drop to Balanced.")
+
+    def update_ytdlp(self):
+        def worker():
+            try:
+                version = subprocess.run([ytdlp_path() or "yt-dlp", "--version"], stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, text=True, timeout=30)
+                self.log(f"Current yt-dlp version: {version.stdout.strip() or 'unknown'} — updating…")
+                result = subprocess.run(
+                    [sys.executable, "-m", "pip", "install", "-U", "yt-dlp"],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=600,
+                )
+                tail = "\n".join(result.stdout.splitlines()[-3:])
+                self.log("yt-dlp update finished. " + tail)
+            except Exception as error:
+                self.log(f"[WARNING] yt-dlp update failed: {error}. Try manually: pip install -U yt-dlp")
+        threading.Thread(target=worker, daemon=True).start()
+
     # ---------- profile extraction ----------
     def start_extract(self):
         profile = self.profile_var.get().strip()
         if not profile:
             messagebox.showerror("Error", "Enter a TikTok username or profile URL first.")
             return
-        if shutil.which("yt-dlp") is None:
+        if ytdlp_path() is None:
             messagebox.showerror("yt-dlp not found", "yt-dlp is required. Install it with:\n\npip install -U yt-dlp")
             return
         self.save_settings()
@@ -572,24 +668,70 @@ class TikTokDownloaderApp:
         threading.Thread(target=self.run_extract, args=(profile,), daemon=True).start()
 
     def run_extract(self, profile):
-        try:
-            self.log(f"Extracting all video URLs from profile: {profile} …")
-            username, urls = extract_profile_urls(profile, self.cookies_var.get().strip())
-            if not urls:
-                raise RuntimeError("No public videos found (private profile, wrong username, or login required — try a cookies file).")
-            output_dir = self.output_var.get().strip() or "tiktok_downloads"
-            os.makedirs(output_dir, exist_ok=True)
-            pdf_path = os.path.join(output_dir, f"tiktok_{username}_video_urls.pdf")
-            txt_path = os.path.join(output_dir, f"tiktok_{username}_video_urls.txt")
-            write_url_pdf(pdf_path, username, urls)
-            with open(txt_path, "w", encoding="utf-8") as handle:
-                handle.write("\n".join(urls) + "\n")
-            self.log(f"Extracted {len(urls)} video URLs from @{username}.")
-            self.log(f"PDF saved: {pdf_path}")
-            self.post("extracted", (pdf_path, len(urls)))
-        except Exception as error:
-            self.log(f"[ERROR] Profile extraction failed: {error}")
-            self.post("extract_failed", str(error))
+        profiles = [item.strip() for item in re.split(r"[,\n;]+", profile) if item.strip()]
+        output_dir = self.output_var.get().strip() or "tiktok_downloads"
+        os.makedirs(output_dir, exist_ok=True)
+        combined_urls, last_pdf, errors = [], "", []
+        for item in profiles:
+            try:
+                self.log(f"Extracting all video URLs from profile: {item} …")
+                username, urls = extract_profile_urls(item, self.cookies_var.get().strip())
+                if not urls:
+                    raise RuntimeError("No public videos found (private profile, wrong username, or login required — try a cookies file).")
+                pdf_path = os.path.join(output_dir, f"tiktok_{username}_video_urls.pdf")
+                txt_path = os.path.join(output_dir, f"tiktok_{username}_video_urls.txt")
+                write_url_pdf(pdf_path, username, urls)
+                with open(txt_path, "w", encoding="utf-8") as handle:
+                    handle.write("\n".join(urls) + "\n")
+                self.log(f"Extracted {len(urls)} video URLs from @{username}. PDF: {pdf_path}")
+                combined_urls.extend(urls)
+                last_pdf = pdf_path
+            except Exception as error:
+                errors.append(f"{item}: {error}")
+                self.log(f"[ERROR] Extraction failed for {item}: {error}")
+        if not combined_urls:
+            self.post("extract_failed", "\n".join(errors) or "No URLs extracted.")
+            return
+        if len(profiles) > 1:
+            combined = list(dict.fromkeys(combined_urls))
+            combined_pdf = os.path.join(output_dir, "tiktok_combined_profiles_video_urls.pdf")
+            write_url_pdf(combined_pdf, "combined profiles", combined)
+            self.log(f"Combined {len(combined)} URLs from {len(profiles)} profiles: {combined_pdf}")
+            self.post("extracted", (combined_pdf, len(combined)))
+        else:
+            self.post("extracted", (last_pdf, len(combined_urls)))
+        self.maybe_start_watch(profiles)
+
+    def maybe_start_watch(self, profiles):
+        minutes = int(self.watch_minutes_var.get() or 0)
+        if minutes <= 0:
+            return
+        self.watch_stop.clear()
+        self.log(f"Watch mode on: re-checking {len(profiles)} profile(s) every {minutes} min for new videos. Stop button ends watching.")
+
+        def watcher():
+            while not self.watch_stop.wait(minutes * 60):
+                if self.stop_event.is_set():
+                    break
+                for item in profiles:
+                    try:
+                        username, urls = extract_profile_urls(item, self.cookies_var.get().strip())
+                        new_urls = [
+                            url for url in urls
+                            if self.history.get(history_key(url), {}).get("status") != "success"
+                        ]
+                        if new_urls:
+                            self.log(f"Watch: {len(new_urls)} new video(s) on @{username}; downloading.")
+                            output_dir = self.output_var.get().strip() or "tiktok_downloads"
+                            new_file = os.path.join(output_dir, f"tiktok_{username}_new_urls.txt")
+                            with open(new_file, "w", encoding="utf-8") as handle:
+                                handle.write("\n".join(new_urls) + "\n")
+                            self.post("watch_new", new_file)
+                        else:
+                            self.log(f"Watch: no new videos on @{username}.")
+                    except Exception as error:
+                        self.log(f"[WARNING] Watch check failed for {item}: {error}")
+        threading.Thread(target=watcher, daemon=True).start()
 
     def _on_extracted(self, payload):
         pdf_path, count = payload
@@ -657,11 +799,31 @@ class TikTokDownloaderApp:
 
     # ---------- control ----------
     def start(self):
+        schedule_at = self.schedule_var.get().strip() if hasattr(self, "schedule_var") else ""
+        if schedule_at and not getattr(self, "_schedule_fired", False):
+            match = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", schedule_at)
+            if not match:
+                messagebox.showerror("Schedule", "Enter schedule time as HH:MM (24-hour), or leave blank.")
+                return
+            now = datetime.now()
+            target = now.replace(hour=int(match.group(1)), minute=int(match.group(2)),
+                                 second=0, microsecond=0)
+            if target <= now:
+                target = target + timedelta(days=1)
+            delay = (target - now).total_seconds()
+            self.log(f"Scheduled: download will start at {target.strftime('%Y-%m-%d %H:%M')}. Keep the app open.")
+            def fire():
+                self._schedule_fired = True
+                self.schedule_var.set("")
+                self.post("scheduled_start")
+            threading.Timer(delay, fire).start()
+            return
+        self._schedule_fired = False
         input_path = self.input_var.get().strip()
         if not input_path or not os.path.exists(input_path):
             messagebox.showerror("Error", "Please select a valid PDF/TXT/CSV file with TikTok URLs.")
             return
-        if shutil.which("yt-dlp") is None:
+        if ytdlp_path() is None:
             messagebox.showerror(
                 "yt-dlp not found",
                 "yt-dlp is required. Install it with:\n\npip install -U yt-dlp",
@@ -705,6 +867,7 @@ class TikTokDownloaderApp:
     def stop(self):
         self.stop_event.set()
         self.pause_event.clear()
+        self.watch_stop.set()
         self._suspend_processes(False)
         self.log("[INFO] Stop requested — terminating running downloads…")
         with self.process_lock:
@@ -793,7 +956,7 @@ class TikTokDownloaderApp:
             if self.stop_event.is_set():
                 return "failed", "stopped"
             command = [
-                "yt-dlp",
+                ytdlp_path() or "yt-dlp",
                 "-P", folder,
                 "-o", "%(uploader)s_%(id)s.%(ext)s",
             ]
@@ -805,14 +968,29 @@ class TikTokDownloaderApp:
                     "--download-archive", os.path.join(folder, ".download-archive.txt"),
                 ]
             command += [
-                "-f", "bv*+ba/b",
+                "-f", {
+                    "Original": "bv*+ba/b",
+                    "720p": "bv*[height<=720]+ba/b[height<=720]/b",
+                    "480p": "bv*[height<=480]+ba/b[height<=480]/b",
+                }.get(self.quality_var.get(), "bv*+ba/b"),
                 "--merge-output-format", "mp4",
+                "-N", str(max(1, int(getattr(self, "fragments", 4)))),
                 "--retries", "3",
                 "--fragment-retries", "3",
                 "--socket-timeout", "30",
                 "--geo-bypass",
                 "--no-warnings",
             ]
+            if shutil.which("aria2c"):
+                command += ["--downloader", "aria2c",
+                            "--downloader-args", "aria2c:-x 8 -s 8 -k 1M"]
+            limit_rate = int(self.limit_rate_var.get() or 0)
+            if limit_rate > 0:
+                command += ["--limit-rate", f"{limit_rate}K"]
+            if self.subtitles_var.get():
+                command += ["--write-subs", "--write-auto-subs", "--sub-langs", "en.*,bn.*"]
+            if self.thumbnail_var.get():
+                command += ["--write-thumbnail"]
             if cookies_path and os.path.exists(cookies_path):
                 command += ["--cookies", cookies_path]
             if proxies:
@@ -976,6 +1154,26 @@ class TikTokDownloaderApp:
                 self.last_failed_file = failed_log_path
         except Exception as error:
             self.log(f"[WARNING] Could not write success list: {error}")
+
+        try:
+            total_bytes = 0
+            for root_dir, _dirs, files in os.walk(base_output):
+                for name in files:
+                    if name.lower().endswith((".mp4", ".webm", ".mkv")):
+                        total_bytes += os.path.getsize(os.path.join(root_dir, name))
+            elapsed = time.time() - self.started_at if self.started_at else 0
+            report_path = os.path.join(
+                base_output, f"download_report_{datetime.now().strftime('%Y%m%d-%H%M%S')}.csv"
+            )
+            with open(report_path, "w", encoding="utf-8") as handle:
+                handle.write("total,downloaded,skipped,failed,elapsed_seconds,output_size_mb,output_folder\n")
+                handle.write(
+                    f"{self.total},{len(self.done_ok)},{len(self.done_skipped)},"
+                    f"{len(self.failed_final)},{elapsed:.0f},{total_bytes / 1048576:.1f},{base_output}\n"
+                )
+            self.log(f"Report saved: {report_path}")
+        except Exception as error:
+            self.log(f"[WARNING] Could not write report: {error}")
 
         summary_lines = [
             f"Downloaded: {len(self.done_ok)}",
