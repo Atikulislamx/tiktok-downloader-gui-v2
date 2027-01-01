@@ -1,0 +1,643 @@
+"""
+TikTok Bulk Downloader GUI — Version 2
+Developed by Atikul Islam Rabbi (https://atikulislam.me)
+
+Reads TikTok video URLs from a PDF (for example the PDF produced by the
+TikTok Video URL Exporter extension), a TXT file, or a CSV file, then
+downloads every video with yt-dlp into per-creator folders.
+
+Version 2 improvements over v1:
+- Stop actually stops: running yt-dlp processes are terminated.
+- Correct progress/statistics across retry passes (no double counting).
+- Thread-safe GUI updates through a queue (no freezes/crashes).
+- Failed URLs are logged once, at the end, with the failure reason,
+  in a timestamped file inside the output folder (never overwritten).
+- Per-creator download archive + skip-existing by video ID (true resume).
+- Per-video timeout, error categorisation, speed/ETA display.
+- Safe filename template, format selection, configurable concurrency.
+- Short links (vm.tiktok.com / vt.tiktok.com) are recognised.
+- Dependency check (yt-dlp, pypdf), cookies picker, settings memory,
+  open-output-folder button.
+"""
+
+import concurrent.futures
+import json
+import os
+import queue
+import random
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from datetime import datetime
+from tkinter import filedialog, messagebox, scrolledtext, ttk
+
+try:
+    import pypdf
+except ImportError:  # PDF input becomes unavailable, TXT/CSV still work
+    pypdf = None
+
+APP_NAME = "TikTok Bulk Downloader"
+VERSION = "2.0.0"
+SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".tiktok_downloader_gui.json")
+
+URL_RE = re.compile(
+    r"https?://(?:www\.|m\.)?tiktok\.com/@[\w.]+\/(?:video|photo)\/\d+"
+    r"|https?://(?:vm|vt)\.tiktok\.com/[\w-]+/?"
+)
+VIDEO_ID_RE = re.compile(r"/(?:video|photo)/(\d+)")
+CREATOR_RE = re.compile(r"tiktok\.com/(@[\w.]+)")
+
+
+def extract_urls_from_text(text):
+    if not text:
+        return []
+    found = [u.rstrip(").,;\"'") for u in URL_RE.findall(text)]
+    return list(dict.fromkeys(found))
+
+
+def extract_urls(path):
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".pdf":
+        if pypdf is None:
+            raise RuntimeError(
+                "pypdf is not installed, so PDF files cannot be read. "
+                "Install it with: pip install pypdf"
+            )
+        urls = []
+        reader = pypdf.PdfReader(path)
+        for page in reader.pages:
+            urls.extend(extract_urls_from_text(page.extract_text() or ""))
+        return list(dict.fromkeys(urls))
+    with open(path, "r", encoding="utf-8", errors="ignore") as handle:
+        return extract_urls_from_text(handle.read())
+
+
+def categorise_error(stderr_text):
+    text = (stderr_text or "").lower()
+    if "private" in text or "login" in text or "log in" in text:
+        return "private/login required"
+    if "404" in text or "not found" in text or "unavailable" in text or "removed" in text:
+        return "deleted/unavailable"
+    if "429" in text or "too many requests" in text or "rate" in text:
+        return "rate limited"
+    if "timed out" in text or "timeout" in text:
+        return "timeout"
+    if "geo" in text or "country" in text or "region" in text:
+        return "region blocked"
+    lines = [line.strip() for line in (stderr_text or "").splitlines() if line.strip()]
+    return lines[-1][:160] if lines else "unknown error"
+
+
+class TikTokDownloaderApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title(f"{APP_NAME} v{VERSION}")
+        self.root.geometry("860x780")
+        self.root.minsize(760, 680)
+
+        self.ui_queue = queue.Queue()
+        self.stop_event = threading.Event()
+        self.active_processes = set()
+        self.process_lock = threading.Lock()
+        self.worker_thread = None
+        self.started_at = None
+
+        # Statistics (unique URLs only; retries never double count)
+        self.total = 0
+        self.done_ok = set()
+        self.done_skipped = set()
+        self.failed_final = {}  # url -> reason
+
+        self.settings = self.load_settings()
+        self.build_ui()
+        self.root.after(100, self.drain_ui_queue)
+        self.check_dependencies()
+
+    # ---------- settings ----------
+    def load_settings(self):
+        try:
+            with open(SETTINGS_FILE, "r", encoding="utf-8") as handle:
+                return json.load(handle)
+        except Exception:
+            return {}
+
+    def save_settings(self):
+        data = {
+            "input": self.input_var.get(),
+            "output": self.output_var.get(),
+            "proxy": self.proxy_var.get(),
+            "cookies": self.cookies_var.get(),
+            "workers": self.workers_var.get(),
+            "timeout": self.timeout_var.get(),
+            "passes": self.passes_var.get(),
+        }
+        try:
+            with open(SETTINGS_FILE, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, indent=2)
+        except Exception:
+            pass
+
+    # ---------- UI ----------
+    def build_ui(self):
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+
+        header = tk.Frame(self.root, bg="#0f0f12")
+        header.pack(fill=tk.X)
+        tk.Label(
+            header, text="TikTok Bulk Downloader", font=("Segoe UI", 16, "bold"),
+            bg="#0f0f12", fg="#ffffff",
+        ).pack(anchor="w", padx=18, pady=(14, 0))
+        tk.Label(
+            header,
+            text="PDF / TXT / CSV থেকে সব TikTok video download করুন  ·  Developed by Atikul Islam Rabbi",
+            font=("Segoe UI", 9), bg="#0f0f12", fg="#b9b9c4",
+        ).pack(anchor="w", padx=18, pady=(2, 14))
+
+        form = tk.Frame(self.root)
+        form.pack(fill=tk.X, padx=18, pady=12)
+        form.columnconfigure(1, weight=1)
+
+        self.input_var = tk.StringVar(value=self.settings.get("input", ""))
+        self.output_var = tk.StringVar(
+            value=self.settings.get("output", os.path.join(os.getcwd(), "tiktok_downloads"))
+        )
+        self.proxy_var = tk.StringVar(value=self.settings.get("proxy", ""))
+        self.cookies_var = tk.StringVar(value=self.settings.get("cookies", ""))
+
+        rows = [
+            ("URL file (PDF/TXT/CSV):", self.input_var, self.browse_input),
+            ("Output folder:", self.output_var, self.browse_output),
+            ("Proxy list (optional):", self.proxy_var, self.browse_proxy),
+            ("Cookies file (optional):", self.cookies_var, self.browse_cookies),
+        ]
+        for row, (label, var, command) in enumerate(rows):
+            tk.Label(form, text=label, font=("Segoe UI", 10)).grid(
+                row=row, column=0, sticky="w", pady=4, padx=(0, 8)
+            )
+            tk.Entry(form, textvariable=var, font=("Segoe UI", 10)).grid(
+                row=row, column=1, sticky="ew", pady=4
+            )
+            tk.Button(form, text="Browse…", command=command).grid(
+                row=row, column=2, padx=(8, 0), pady=4
+            )
+
+        options = tk.Frame(self.root)
+        options.pack(fill=tk.X, padx=18)
+        self.workers_var = tk.IntVar(value=int(self.settings.get("workers", 3)))
+        self.timeout_var = tk.IntVar(value=int(self.settings.get("timeout", 300)))
+        self.passes_var = tk.IntVar(value=int(self.settings.get("passes", 3)))
+
+        tk.Label(options, text="Parallel downloads:").pack(side=tk.LEFT)
+        ttk.Spinbox(options, from_=1, to=8, width=4, textvariable=self.workers_var).pack(
+            side=tk.LEFT, padx=(4, 16)
+        )
+        tk.Label(options, text="Timeout per video (sec):").pack(side=tk.LEFT)
+        ttk.Spinbox(options, from_=30, to=3600, increment=30, width=6,
+                    textvariable=self.timeout_var).pack(side=tk.LEFT, padx=(4, 16))
+        tk.Label(options, text="Retry passes:").pack(side=tk.LEFT)
+        ttk.Spinbox(options, from_=1, to=6, width=4, textvariable=self.passes_var).pack(
+            side=tk.LEFT, padx=(4, 0)
+        )
+
+        buttons = tk.Frame(self.root)
+        buttons.pack(pady=14)
+        self.start_btn = tk.Button(
+            buttons, text="▶  Start Downloading", font=("Segoe UI", 11, "bold"),
+            bg="#fe2c55", fg="white", activebackground="#e8264c", activeforeground="white",
+            padx=18, pady=7, relief=tk.FLAT, command=self.start,
+        )
+        self.start_btn.pack(side=tk.LEFT, padx=6)
+        self.stop_btn = tk.Button(
+            buttons, text="■  Stop", font=("Segoe UI", 11, "bold"),
+            bg="#33333d", fg="white", padx=18, pady=7, relief=tk.FLAT,
+            state=tk.DISABLED, command=self.stop,
+        )
+        self.stop_btn.pack(side=tk.LEFT, padx=6)
+        tk.Button(
+            buttons, text="Open output folder", font=("Segoe UI", 10),
+            padx=14, pady=7, relief=tk.FLAT, command=self.open_output,
+        ).pack(side=tk.LEFT, padx=6)
+
+        self.stats_label = tk.Label(
+            self.root, text="Downloaded: 0  |  Skipped (already have): 0  |  Failed: 0  |  Remaining: 0",
+            font=("Segoe UI", 10, "bold"), bg="#e8e8ee", pady=6,
+        )
+        self.stats_label.pack(fill=tk.X, padx=18)
+
+        self.progress_label = tk.Label(
+            self.root, text="Progress: 0 / 0 videos (0%)", font=("Segoe UI", 10)
+        )
+        self.progress_label.pack(anchor="w", padx=18, pady=(10, 2))
+        self.progress_bar = ttk.Progressbar(self.root, orient="horizontal", mode="determinate")
+        self.progress_bar.pack(fill=tk.X, padx=18)
+        self.eta_label = tk.Label(self.root, text="", font=("Segoe UI", 9), fg="#555560")
+        self.eta_label.pack(anchor="w", padx=18, pady=(2, 6))
+
+        tk.Label(self.root, text="Log:", font=("Segoe UI", 10, "bold")).pack(
+            anchor="w", padx=18
+        )
+        self.log_area = scrolledtext.ScrolledText(
+            self.root, height=14, font=("Consolas", 9), state=tk.DISABLED
+        )
+        self.log_area.pack(fill=tk.BOTH, expand=True, padx=18, pady=(4, 16))
+
+    # ---------- file pickers ----------
+    def browse_input(self):
+        path = filedialog.askopenfilename(
+            filetypes=[("URL files", "*.pdf *.txt *.csv"), ("All files", "*.*")]
+        )
+        if path:
+            self.input_var.set(path)
+
+    def browse_output(self):
+        path = filedialog.askdirectory()
+        if path:
+            self.output_var.set(path)
+
+    def browse_proxy(self):
+        path = filedialog.askopenfilename(filetypes=[("Text files", "*.txt"), ("All files", "*.*")])
+        if path:
+            self.proxy_var.set(path)
+
+    def browse_cookies(self):
+        path = filedialog.askopenfilename(filetypes=[("Text files", "*.txt"), ("All files", "*.*")])
+        if path:
+            self.cookies_var.set(path)
+
+    def open_output(self):
+        folder = self.output_var.get() or "."
+        os.makedirs(folder, exist_ok=True)
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(folder)  # noqa: S606 - user-chosen folder
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", folder])
+            else:
+                subprocess.Popen(["xdg-open", folder])
+        except Exception as error:
+            messagebox.showerror("Error", f"Could not open folder: {error}")
+
+    # ---------- thread-safe UI ----------
+    def post(self, kind, payload=None):
+        self.ui_queue.put((kind, payload))
+
+    def drain_ui_queue(self):
+        try:
+            while True:
+                kind, payload = self.ui_queue.get_nowait()
+                if kind == "log":
+                    self._append_log(payload)
+                elif kind == "progress":
+                    self._refresh_progress()
+                elif kind == "finished":
+                    self._on_finished(payload)
+        except queue.Empty:
+            pass
+        self.root.after(100, self.drain_ui_queue)
+
+    def _append_log(self, message):
+        self.log_area.config(state=tk.NORMAL)
+        self.log_area.insert(tk.END, message + "\n")
+        self.log_area.see(tk.END)
+        self.log_area.config(state=tk.DISABLED)
+
+    def log(self, message):
+        self.post("log", message)
+
+    def _refresh_progress(self):
+        finished = len(self.done_ok) + len(self.done_skipped) + len(self.failed_final)
+        percent = int(finished / self.total * 100) if self.total else 0
+        self.progress_bar["value"] = percent
+        self.progress_label.config(
+            text=f"Progress: {finished} / {self.total} videos ({percent}%)"
+        )
+        remaining = max(0, self.total - finished)
+        self.stats_label.config(
+            text=(
+                f"Downloaded: {len(self.done_ok)}  |  Skipped (already have): "
+                f"{len(self.done_skipped)}  |  Failed: {len(self.failed_final)}  |  "
+                f"Remaining: {remaining}"
+            )
+        )
+        if self.started_at and finished:
+            elapsed = time.time() - self.started_at
+            rate = finished / elapsed if elapsed else 0
+            eta = remaining / rate if rate else 0
+            self.eta_label.config(
+                text=(
+                    f"Elapsed {self._fmt_time(elapsed)}  ·  "
+                    f"{rate * 60:.1f} videos/min  ·  ETA {self._fmt_time(eta)}"
+                )
+            )
+
+    @staticmethod
+    def _fmt_time(seconds):
+        seconds = int(seconds)
+        hours, rem = divmod(seconds, 3600)
+        minutes, secs = divmod(rem, 60)
+        if hours:
+            return f"{hours}h {minutes}m"
+        if minutes:
+            return f"{minutes}m {secs}s"
+        return f"{secs}s"
+
+    def check_dependencies(self):
+        if shutil.which("yt-dlp") is None:
+            self._append_log(
+                "[WARNING] yt-dlp was not found on PATH. Install it first: "
+                "pip install -U yt-dlp  (or download yt-dlp.exe next to this script)."
+            )
+        if pypdf is None:
+            self._append_log(
+                "[WARNING] pypdf is not installed — PDF input will not work. "
+                "Install it with: pip install pypdf"
+            )
+
+    # ---------- control ----------
+    def start(self):
+        input_path = self.input_var.get().strip()
+        if not input_path or not os.path.exists(input_path):
+            messagebox.showerror("Error", "Please select a valid PDF/TXT/CSV file with TikTok URLs.")
+            return
+        if shutil.which("yt-dlp") is None:
+            messagebox.showerror(
+                "yt-dlp not found",
+                "yt-dlp is required. Install it with:\n\npip install -U yt-dlp",
+            )
+            return
+        self.save_settings()
+        self.stop_event.clear()
+        self.done_ok, self.done_skipped, self.failed_final = set(), set(), {}
+        self.total = 0
+        self.started_at = time.time()
+        self.start_btn.config(state=tk.DISABLED)
+        self.stop_btn.config(state=tk.NORMAL)
+        self._refresh_progress()
+        self.worker_thread = threading.Thread(target=self.run_downloader, daemon=True)
+        self.worker_thread.start()
+
+    def stop(self):
+        self.stop_event.set()
+        self.log("[INFO] Stop requested — terminating running downloads…")
+        with self.process_lock:
+            processes = list(self.active_processes)
+        for proc in processes:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+    def _on_finished(self, summary):
+        self.start_btn.config(state=tk.NORMAL)
+        self.stop_btn.config(state=tk.DISABLED)
+        self._refresh_progress()
+        title, message, is_error = summary
+        if is_error:
+            messagebox.showwarning(title, message)
+        else:
+            messagebox.showinfo(title, message)
+
+    # ---------- proxies ----------
+    def load_live_proxies(self, proxy_path):
+        if not proxy_path or not os.path.exists(proxy_path):
+            self.log("No proxy file selected. Using direct connection.")
+            return []
+        with open(proxy_path, "r", encoding="utf-8", errors="ignore") as handle:
+            raw = [line.strip() for line in handle if line.strip()]
+        valid = [p for p in raw if re.match(r"^(https?|socks5)://", p)]
+        if len(valid) != len(raw):
+            self.log(f"[WARNING] {len(raw) - len(valid)} proxy lines ignored (must start with http://, https:// or socks5://).")
+        if not valid:
+            return []
+        self.log(f"Testing {len(valid)} proxies…")
+        try:
+            import requests
+        except ImportError:
+            self.log("[WARNING] requests is not installed; skipping proxy test, using proxies as-is.")
+            return valid
+
+        def alive(proxy):
+            try:
+                response = requests.get(
+                    "https://www.tiktok.com",
+                    proxies={"http": proxy, "https": proxy},
+                    timeout=5,
+                )
+                return response.status_code < 500
+            except Exception:
+                return False
+
+        live = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as executor:
+            for proxy, ok in zip(valid, executor.map(alive, valid)):
+                if ok:
+                    live.append(proxy)
+        if live:
+            self.log(f"Proxy check: {len(live)}/{len(valid)} alive.")
+        else:
+            self.log("[WARNING] All proxies failed. Falling back to direct connection.")
+        return live
+
+    # ---------- downloading ----------
+    def already_have(self, folder, url):
+        match = VIDEO_ID_RE.search(url)
+        if not match or not os.path.isdir(folder):
+            return False
+        video_id = match.group(1)
+        return any(video_id in name for name in os.listdir(folder))
+
+    def download_one(self, url, base_output, proxies, cookies_path, timeout):
+        """Returns (status, reason) where status is ok / skipped / failed."""
+        if self.stop_event.is_set():
+            return "failed", "stopped"
+        creator = CREATOR_RE.search(url)
+        folder = os.path.join(base_output, creator.group(1)) if creator else base_output
+        os.makedirs(folder, exist_ok=True)
+        if self.already_have(folder, url):
+            return "skipped", "already downloaded"
+
+        last_reason = "unknown error"
+        for attempt in range(1, 4):
+            if self.stop_event.is_set():
+                return "failed", "stopped"
+            command = [
+                "yt-dlp",
+                "-P", folder,
+                "-o", "%(uploader)s_%(id)s.%(ext)s",
+                "--no-overwrites",
+                "--download-archive", os.path.join(folder, ".download-archive.txt"),
+                "-f", "bv*+ba/b",
+                "--merge-output-format", "mp4",
+                "--retries", "3",
+                "--fragment-retries", "3",
+                "--socket-timeout", "30",
+                "--geo-bypass",
+                "--no-warnings",
+            ]
+            if cookies_path and os.path.exists(cookies_path):
+                command += ["--cookies", cookies_path]
+            if proxies:
+                command += ["--proxy", random.choice(proxies)]
+            command.append(url)
+
+            try:
+                proc = subprocess.Popen(
+                    command,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            except Exception as error:
+                return "failed", f"could not start yt-dlp: {error}"
+            with self.process_lock:
+                self.active_processes.add(proc)
+            try:
+                _, stderr = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.communicate(timeout=10)
+                except Exception:
+                    pass
+                last_reason = f"timeout after {timeout}s"
+                continue
+            finally:
+                with self.process_lock:
+                    self.active_processes.discard(proc)
+
+            if self.stop_event.is_set():
+                return "failed", "stopped"
+            if proc.returncode == 0:
+                return "ok", ""
+            last_reason = categorise_error(stderr)
+            if last_reason in ("deleted/unavailable", "private/login required"):
+                break  # retrying will not help
+            time.sleep(random.uniform(2, 5) * attempt)
+        return "failed", last_reason
+
+    def run_downloader(self):
+        input_path = self.input_var.get().strip()
+        base_output = self.output_var.get().strip() or "tiktok_downloads"
+        proxy_path = self.proxy_var.get().strip()
+        cookies_path = self.cookies_var.get().strip()
+        workers = max(1, min(8, int(self.workers_var.get())))
+        timeout = max(30, int(self.timeout_var.get()))
+        max_passes = max(1, int(self.passes_var.get()))
+
+        try:
+            os.makedirs(base_output, exist_ok=True)
+            self.log(f"Reading URLs from: {input_path}")
+            urls = extract_urls(input_path)
+        except Exception as error:
+            self.log(f"[ERROR] Could not read URLs: {error}")
+            self.post("finished", ("Error", f"Could not read URLs:\n{error}", True))
+            return
+
+        self.total = len(urls)
+        self.post("progress")
+        self.log(f"Found {self.total} unique TikTok URLs.")
+        if not urls:
+            self.post("finished", ("No URLs", "No TikTok video URLs were found in that file.", True))
+            return
+
+        proxies = self.load_live_proxies(proxy_path)
+        if cookies_path and os.path.exists(cookies_path):
+            self.log("Using cookies file for authentication.")
+        elif os.path.exists("cookies.txt"):
+            cookies_path = "cookies.txt"
+            self.log("Found cookies.txt next to the script; using it.")
+
+        remaining = list(urls)
+        for pass_num in range(1, max_passes + 1):
+            if not remaining or self.stop_event.is_set():
+                break
+            self.log(f"\n--- PASS {pass_num}/{max_passes}: {len(remaining)} videos ---")
+            failed_this_pass = {}
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                future_to_url = {
+                    executor.submit(
+                        self.download_one, url, base_output, proxies, cookies_path, timeout
+                    ): url
+                    for url in remaining
+                }
+                for future in concurrent.futures.as_completed(future_to_url):
+                    url = future_to_url[future]
+                    try:
+                        status, reason = future.result()
+                    except Exception as error:  # defensive; download_one handles its own errors
+                        status, reason = "failed", str(error)[:160]
+                    if status == "ok":
+                        self.done_ok.add(url)
+                        self.failed_final.pop(url, None)
+                        self.log(f"[OK] {url}")
+                    elif status == "skipped":
+                        self.done_skipped.add(url)
+                        self.failed_final.pop(url, None)
+                        self.log(f"[SKIP] already have {url}")
+                    else:
+                        if reason != "stopped":
+                            failed_this_pass[url] = reason
+                            self.log(f"[FAILED] {url} — {reason}")
+                    self.post("progress")
+
+            remaining = list(failed_this_pass)
+            # Only failures that survive every pass are final.
+            self.failed_final = dict(failed_this_pass) if pass_num == max_passes else {}
+            self.post("progress")
+            if remaining and pass_num < max_passes and not self.stop_event.is_set():
+                wait = 20 * pass_num
+                self.log(f"Pass {pass_num} done. {len(remaining)} failed; waiting {wait}s before retry…")
+                for _ in range(wait):
+                    if self.stop_event.is_set():
+                        break
+                    time.sleep(1)
+
+        stopped = self.stop_event.is_set()
+        if remaining and not stopped:
+            self.failed_final = {url: self.failed_final.get(url, "failed") for url in remaining}
+        self.post("progress")
+
+        failed_log_path = None
+        if self.failed_final:
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            failed_log_path = os.path.join(base_output, f"failed_downloads_{stamp}.txt")
+            try:
+                with open(failed_log_path, "w", encoding="utf-8") as handle:
+                    handle.write("# Failed TikTok video URLs (url<TAB>reason)\n")
+                    for url, reason in sorted(self.failed_final.items()):
+                        handle.write(f"{url}\t{reason}\n")
+                self.log(f"Failed URLs saved to: {failed_log_path}")
+            except Exception as error:
+                self.log(f"[WARNING] Could not write failed log: {error}")
+
+        summary_lines = [
+            f"Downloaded: {len(self.done_ok)}",
+            f"Skipped (already have): {len(self.done_skipped)}",
+            f"Failed: {len(self.failed_final)}",
+            f"Output folder: {base_output}",
+        ]
+        if failed_log_path:
+            summary_lines.append(f"Failed log: {failed_log_path}")
+        if stopped:
+            self.log("\n[INFO] Stopped by user. Run again to resume — finished videos are skipped.")
+            self.post("finished", ("Stopped", "\n".join(summary_lines), False))
+        elif self.failed_final:
+            self.post("finished", ("Completed with errors", "\n".join(summary_lines), True))
+        else:
+            self.log("\nALL VIDEOS DOWNLOADED SUCCESSFULLY!")
+            self.post("finished", ("Success!", "\n".join(summary_lines), False))
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = TikTokDownloaderApp(root)
+    root.mainloop()
