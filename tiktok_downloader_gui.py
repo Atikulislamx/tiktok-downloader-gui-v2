@@ -46,7 +46,7 @@ except ImportError:  # PDF input becomes unavailable, TXT/CSV still work
     pypdf = None
 
 APP_NAME = "TikTok Bulk Downloader"
-VERSION = "4.2.0"
+VERSION = "4.2.1"
 SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".tiktok_downloader_gui.json")
 HISTORY_FILE = os.path.join(os.path.expanduser("~"), ".tiktok_downloader_history.json")
 
@@ -228,7 +228,7 @@ def write_url_pdf(path, username, urls):
         handle.write(out)
 
 
-def extract_profile_urls(username, cookies_path="", proxy="", rounds=8, log=None, cookies_browser=""):
+def extract_profile_urls(username, cookies_path="", proxy="", rounds=8, log=None, cookies_browser="", progress=None):
     """Collect every public video URL of a profile with yt-dlp flat extraction.
 
     TikTok profile listings truncate at random depth (yt-dlp issue #15348):
@@ -254,6 +254,8 @@ def extract_profile_urls(username, cookies_path="", proxy="", rounds=8, log=None
             target = f" / {total_reported} reported by TikTok" if total_reported else ""
             log(f"  extraction round {round_num}: {len(urls)} found, "
                 f"{len(new)} new, total so far {len(merged)}{target}")
+        if progress:
+            progress(len(merged), total_reported, round_num, rounds)
         if total_reported and len(merged) >= total_reported:
             break
         if not new:
@@ -602,6 +604,8 @@ class TikTokDownloaderApp:
                     self._append_log(payload)
                 elif kind == "progress":
                     self._refresh_progress()
+                elif kind == "extract_progress":
+                    self._on_extract_progress(payload)
                 elif kind == "extracted":
                     self._on_extracted(payload)
                 elif kind == "scheduled_start":
@@ -610,6 +614,8 @@ class TikTokDownloaderApp:
                     self.input_var.set(payload)
                     self.start()
                 elif kind == "extract_failed":
+                    self._stop_extract_progress()
+                    self.progress_label.config(text="Extraction failed")
                     self.extract_btn.config(state=tk.NORMAL, text="Extract URLs to PDF")
                     messagebox.showerror("Extraction failed", payload)
                 elif kind == "finished":
@@ -630,6 +636,7 @@ class TikTokDownloaderApp:
     def _refresh_progress(self):
         finished = len(self.done_ok) + len(self.done_skipped) + len(self.failed_final)
         percent = int(finished / self.total * 100) if self.total else 0
+        self.progress_bar.config(mode="determinate", maximum=100)
         self.progress_bar["value"] = percent
         self.progress_label.config(
             text=f"Progress: {finished} / {self.total} videos ({percent}%)"
@@ -723,6 +730,10 @@ class TikTokDownloaderApp:
             return
         self.save_settings()
         self.extract_btn.config(state=tk.DISABLED, text="Extracting… (big profiles take a while)")
+        self.progress_bar.config(mode="indeterminate")
+        self.progress_bar.start(12)
+        self.progress_label.config(text="Extracting video links… starting")
+        self.eta_label.config(text="")
         threading.Thread(target=self.run_extract, args=(profile,), daemon=True).start()
 
     def run_extract(self, profile):
@@ -737,6 +748,9 @@ class TikTokDownloaderApp:
                 username, urls = extract_profile_urls(
                     item, self.cookies_var.get().strip(), log=self.log,
                     cookies_browser="" if browser == "None" else browser,
+                    progress=lambda found, total, rnd, rounds: self.post(
+                        "extract_progress", (item, found, total, rnd, rounds)
+                    ),
                 )
                 previous_txt = os.path.join(output_dir, f"tiktok_{username}_video_urls.txt")
                 if os.path.exists(previous_txt):
@@ -801,8 +815,28 @@ class TikTokDownloaderApp:
                         self.log(f"[WARNING] Watch check failed for {item}: {error}")
         threading.Thread(target=watcher, daemon=True).start()
 
+    def _on_extract_progress(self, payload):
+        item, found, total, round_num, rounds = payload
+        if total:
+            self.progress_bar.stop()
+            self.progress_bar.config(mode="determinate", maximum=total, value=min(found, total))
+            percent = int(min(found, total) / total * 100)
+            self.progress_label.config(
+                text=f"Extracting {item}: {found} / {total} video links ({percent}%) — round {round_num}/{rounds}"
+            )
+        else:
+            self.progress_label.config(
+                text=f"Extracting {item}: {found} video links so far — round {round_num}/{rounds}"
+            )
+
+    def _stop_extract_progress(self):
+        self.progress_bar.stop()
+        self.progress_bar.config(mode="determinate", maximum=100, value=0)
+
     def _on_extracted(self, payload):
         pdf_path, count = payload
+        self._stop_extract_progress()
+        self.progress_label.config(text=f"Extraction complete: {count} video links in PDF")
         self.extract_btn.config(state=tk.NORMAL, text="Extract URLs to PDF")
         self.input_var.set(pdf_path)
         self.save_settings()
