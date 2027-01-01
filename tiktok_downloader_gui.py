@@ -46,7 +46,7 @@ except ImportError:  # PDF input becomes unavailable, TXT/CSV still work
     pypdf = None
 
 APP_NAME = "TikTok Bulk Downloader"
-VERSION = "4.0.1"
+VERSION = "4.1.0"
 SETTINGS_FILE = os.path.join(os.path.expanduser("~"), ".tiktok_downloader_gui.json")
 HISTORY_FILE = os.path.join(os.path.expanduser("~"), ".tiktok_downloader_history.json")
 
@@ -228,8 +228,36 @@ def write_url_pdf(path, username, urls):
         handle.write(out)
 
 
-def extract_profile_urls(username, cookies_path="", proxy=""):
-    """Collect every public video URL of a profile with yt-dlp flat extraction."""
+def extract_profile_urls(username, cookies_path="", proxy="", rounds=5, log=None):
+    """Collect every public video URL of a profile with yt-dlp flat extraction.
+
+    TikTok profile listings truncate at random depth (yt-dlp issue #15348):
+    one walk may return 270 posts, the next 1,125, the next 4,606, each set
+    contained in the next. So we walk repeatedly and MERGE the results,
+    stopping when two consecutive walks add nothing new.
+    """
+    merged, seen = [], set()
+    empty_rounds = 0
+    resolved = username
+    for round_num in range(1, rounds + 1):
+        resolved, urls = _extract_profile_once(username, cookies_path, proxy)
+        new = [url for url in urls if url not in seen]
+        for url in new:
+            seen.add(url)
+            merged.append(url)
+        if log:
+            log(f"  extraction round {round_num}: {len(urls)} found, "
+                f"{len(new)} new, total so far {len(merged)}")
+        if not new:
+            empty_rounds += 1
+            if empty_rounds >= 2:
+                break
+        else:
+            empty_rounds = 0
+    return resolved, merged
+
+
+def _extract_profile_once(username, cookies_path="", proxy=""):
     username = username.strip().lstrip("@")
     match = re.search(r"tiktok\.com/@([\w.]+)", username)
     if match:
@@ -680,7 +708,15 @@ class TikTokDownloaderApp:
         for item in profiles:
             try:
                 self.log(f"Extracting all video URLs from profile: {item} …")
-                username, urls = extract_profile_urls(item, self.cookies_var.get().strip())
+                username, urls = extract_profile_urls(
+                    item, self.cookies_var.get().strip(), log=self.log
+                )
+                previous_txt = os.path.join(output_dir, f"tiktok_{username}_video_urls.txt")
+                if os.path.exists(previous_txt):
+                    before = len(urls)
+                    urls = list(dict.fromkeys(urls + extract_urls(previous_txt)))
+                    if len(urls) > before:
+                        self.log(f"Merged {len(urls) - before} URL(s) from the previous extraction of @{username}.")
                 if not urls:
                     raise RuntimeError("No public videos found (private profile, wrong username, or login required — try a cookies file).")
                 pdf_path = os.path.join(output_dir, f"tiktok_{username}_video_urls.pdf")
@@ -720,7 +756,7 @@ class TikTokDownloaderApp:
                     break
                 for item in profiles:
                     try:
-                        username, urls = extract_profile_urls(item, self.cookies_var.get().strip())
+                        username, urls = extract_profile_urls(item, self.cookies_var.get().strip(), rounds=2)
                         new_urls = [
                             url for url in urls
                             if self.history.get(history_key(url), {}).get("status") != "success"

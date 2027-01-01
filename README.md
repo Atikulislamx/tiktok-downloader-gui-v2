@@ -40,6 +40,10 @@ On Windows you can also place `yt-dlp.exe` next to the script instead of install
 
 Settings are remembered between runs.
 
+## Version 4.1 — deep extraction
+
+TikTok profile listings truncate at random depth (yt-dlp issue #15348): one walk of a big profile may return ~1,099 URLs, the next far more. Extraction now walks the profile repeatedly (up to 5 rounds), merges every round, merges the previous extraction file too, and stops only when two rounds in a row add nothing new. Log shows each round's count. A cookies file from your logged-in TikTok session still helps TikTok return deeper listings.
+
 ## Version 4 additions
 
 - Profile extraction built in: username → PDF of all video URLs → optional automatic download, all in one app.
