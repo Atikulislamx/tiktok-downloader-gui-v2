@@ -1,0 +1,14 @@
+.DS_Store
+__pycache__/
+*.zip
+cookies.txt
+downloads_archive.txt
+failed_downloads*.txt
+tiktok_downloads/
+
+
+
+
+
+
+
